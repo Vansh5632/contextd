@@ -549,7 +549,13 @@ pub fn apply_extraction_verified(
         if event.source != EventSource::Note {
             continue;
         }
-        if applied.contains(&event.id) {
+        // A claim that cites this note has already been decided. A span the
+        // model has not seen yet stays open, even when a sibling span cited
+        // the same note. Otherwise a restart before the first verified
+        // handoff would keep that span a hypothesis forever.
+        if applied.contains(&event.id)
+            && model_spans_settled(&event, log, index, &projection, verification)
+        {
             continue;
         }
         let text = payload_str(&event, "text").trim().to_string();
@@ -678,6 +684,22 @@ pub fn apply_extraction_verified(
                     draft.primary,
                 );
                 if judgment.label != crate::verify::Label::Supported {
+                    if judgment.route == "semantic_failed" {
+                        // Keep the wording, but do not cite the note. A later
+                        // verified handoff can still admit the span. A real
+                        // insufficient verdict cites the note and stays put.
+                        let mut open = draft.clone();
+                        open.evidence_ids.retain(|id| id != &event.id);
+                        remember_unverified(
+                            log,
+                            &open,
+                            &mut projection,
+                            &mut report,
+                            &mut diagnostics,
+                            judgment.route,
+                        );
+                        continue;
+                    }
                     remember_unverified(
                         log,
                         &draft,
@@ -716,6 +738,9 @@ pub fn apply_extraction_verified(
                 &mut report,
                 &mut diagnostics,
             );
+            if draft.verified && draft.kind == "reality" {
+                close_open_hypothesis(log, &draft, &mut projection, &mut report, &mut diagnostics);
+            }
             accept_or_record(
                 log,
                 &draft.candidate(),
@@ -1883,6 +1908,58 @@ fn seed_seen(events: &[RawEvent]) -> Vec<(String, String)> {
     seen
 }
 
+/// True when every reality span that still needs a model already has a
+/// current claim. A missing claim means this handoff has not decided it.
+fn model_spans_settled(
+    note: &RawEvent,
+    events: &[RawEvent],
+    index: usize,
+    projection: &Projection,
+    verification: &crate::verify::Verification,
+) -> bool {
+    let text = payload_str(note, "text");
+    let Some(task_event) = note_task(events, note) else {
+        return true;
+    };
+    let task = task_for(task_event);
+    let support = support_event(events, note, index);
+    let mut diagnostics = Vec::new();
+    for draft in drafts_for_note(note, &text, support, &task, &mut diagnostics) {
+        if draft.kind != "reality" {
+            continue;
+        }
+        let evidence = judgment_evidence(&draft, events);
+        if !crate::verify::needs_model_span(&draft.text, &evidence, draft.primary) {
+            continue;
+        }
+        let matching: Vec<_> = projection
+            .claims
+            .iter()
+            .filter(|claim| {
+                claim.status == ClaimStatus::Current
+                    && collapse(&claim.text) == collapse(&draft.text)
+            })
+            .collect();
+        let established = matching.iter().any(|claim| {
+            claim.kind == ClaimKind::Reality && claim.confidence != ClaimConfidence::Hypothesis
+        });
+        if established {
+            continue;
+        }
+        let upgrading = verification
+            .verdict_for(&draft.text)
+            .is_some_and(|verdict| verdict.label == crate::verify::Label::Supported);
+        let placeholder = matching.iter().any(|claim| {
+            claim.confidence == ClaimConfidence::Hypothesis
+                && !claim.evidence_ids.iter().any(|id| id == &note.id)
+        });
+        if matching.is_empty() || (placeholder && upgrading) {
+            return false;
+        }
+    }
+    true
+}
+
 fn cited_notes(events: &[RawEvent]) -> BTreeSet<String> {
     let mut notes = BTreeSet::new();
     for event in events {
@@ -2829,6 +2906,68 @@ fn demote_claim(
     accept_or_record(log, &uncertain, projection, seen, report, diagnostics);
 }
 
+/// The hypothesis written when no model result existed is not a decision.
+/// Admitting the reality supersedes it so the sentence is not stored twice.
+fn close_open_hypothesis(
+    log: &mut Vec<RawEvent>,
+    draft: &Draft,
+    projection: &mut Projection,
+    report: &mut HandoffReport,
+    diagnostics: &mut Vec<DecisionTrace>,
+) {
+    let note_id = draft.evidence_ids.first().map(String::as_str);
+    let Some(target) = projection
+        .claims
+        .iter()
+        .find(|claim| {
+            claim.status == ClaimStatus::Current
+                && claim.confidence == ClaimConfidence::Hypothesis
+                && collapse(&claim.text) == collapse(&draft.text)
+                && note_id
+                    .is_none_or(|id| !claim.evidence_ids.iter().any(|evidence| evidence == id))
+        })
+        .cloned()
+    else {
+        return;
+    };
+    let event = ClaimEvent {
+        op: ClaimOp::Supersede,
+        claim_id: format!("close_{}", target.id),
+        task_id: target.task_id.clone(),
+        kind: None,
+        subject: None,
+        text: None,
+        confidence: None,
+        origin: ClaimOrigin::Agent,
+        outcome: None,
+        artifact_refs: Vec::new(),
+        evidence_ids: draft.evidence_ids.clone(),
+        supersedes: Some(target.id.clone()),
+    };
+    if validate(ClaimOrigin::Agent, &event)
+        .and_then(|_| validate_against_projection(ClaimOrigin::Agent, &event, projection))
+        .is_err()
+    {
+        return;
+    }
+    push_event(log, event, format!("c2_close_{}", target.id));
+    *projection = fold(log);
+    trace(
+        diagnostics,
+        "admit",
+        &draft.text,
+        "accepted",
+        "retract",
+        "not_applicable",
+    );
+    report.accepted.push(json!({
+        "claim_id": format!("close_{}", target.id),
+        "kind": "retract",
+        "text": target.text,
+        "evidence_ids": draft.evidence_ids,
+    }));
+}
+
 fn remember_unverified(
     log: &mut Vec<RawEvent>,
     draft: &Draft,
@@ -2837,7 +2976,11 @@ fn remember_unverified(
     diagnostics: &mut Vec<DecisionTrace>,
     route: &str,
 ) {
-    let support_id = draft.evidence_ids.get(1).map(String::as_str);
+    let support_id = draft
+        .evidence_ids
+        .iter()
+        .find(|id| event_by_id(log, id).is_some_and(|event| event.source == EventSource::Shell));
+    let support_id = support_id.map(String::as_str);
     trace_cited(
         diagnostics,
         "apply_extraction",
@@ -3125,6 +3268,117 @@ mod tests {
         let realities = current_texts(&projection, ClaimKind::Reality);
         assert!(realities.iter().any(|text| text == kept), "{realities:?}");
         assert!(!realities.iter().any(|text| text.contains("not counted")));
+    }
+
+    #[test]
+    fn an_unverified_semantic_span_stays_open_for_a_later_verdict() {
+        let listing =
+            "def release(self, permit):\n    self.quota_left += 1\n    self.release_permit()\n";
+        let paraphrase = "the quota left counter grows by one before the permit is released";
+        let mut events = vec![
+            shell(
+                "s",
+                1,
+                "python -m pytest -q tests/test_release.py",
+                "1 failed",
+                1,
+            ),
+            shell("g", 2, "sed -n 1,20p release.py", listing, 0),
+            conclusion("c", 3, paraphrase, "g"),
+        ];
+        let first = apply_extraction_verified(&mut events, &crate::verify::Verification::default());
+        assert!(first.rejected.is_empty(), "{:?}", first.rejected);
+        let projection = fold(&events);
+        assert!(
+            current_texts(&projection, ClaimKind::Reality)
+                .iter()
+                .all(|text| text.contains("exited")),
+            "unverified paraphrase was admitted: {:?}",
+            current_texts(&projection, ClaimKind::Reality)
+        );
+        assert!(
+            projection.claims.iter().any(|claim| {
+                claim.text == paraphrase
+                    && claim.confidence == ClaimConfidence::Hypothesis
+                    && !claim.evidence_ids.iter().any(|id| id == "c")
+            }),
+            "the open hypothesis must not cite the note: {:?}",
+            projection.claims
+        );
+        let second = apply_extraction_verified(
+            &mut events,
+            &supported_verdict(paraphrase, "self.quota_left += 1"),
+        );
+        assert!(second.rejected.is_empty(), "{:?}", second.rejected);
+        let admitted = fold(&events);
+        assert!(
+            current_texts(&admitted, ClaimKind::Reality)
+                .iter()
+                .any(|text| text == paraphrase),
+            "later supported verdict did not admit the open span"
+        );
+        assert!(
+            current_texts(&admitted, ClaimKind::Unknown)
+                .iter()
+                .all(|text| text != paraphrase),
+            "the open hypothesis should be superseded once the reality is admitted"
+        );
+    }
+
+    #[test]
+    fn a_literal_sibling_does_not_block_a_later_paraphrase() {
+        let listing =
+            "def release(self, permit):\n    self.quota_left += 1\n    self.release_permit()\n";
+        let literal = "quota_left increases by 1 before release_permit";
+        let paraphrase = "the quota left counter grows by one before the permit is released";
+        let sentence = format!("{literal}; {paraphrase}");
+        let mut events = vec![
+            shell(
+                "s",
+                1,
+                "python -m pytest -q tests/test_release.py",
+                "1 failed",
+                1,
+            ),
+            shell("g", 2, "sed -n 1,20p release.py", listing, 0),
+            conclusion("c", 3, &sentence, "g"),
+        ];
+        let first = apply_extraction_verified(&mut events, &crate::verify::Verification::default());
+        assert!(first.rejected.is_empty(), "{:?}", first.rejected);
+        let projection = fold(&events);
+        assert!(
+            current_texts(&projection, ClaimKind::Reality)
+                .iter()
+                .any(|text| text == literal),
+            "{:?}",
+            current_texts(&projection, ClaimKind::Reality)
+        );
+        assert!(
+            !current_texts(&projection, ClaimKind::Reality)
+                .iter()
+                .any(|text| text == paraphrase)
+        );
+        let second = apply_extraction_verified(
+            &mut events,
+            &supported_verdict(paraphrase, "self.quota_left += 1"),
+        );
+        assert!(second.rejected.is_empty(), "{:?}", second.rejected);
+        let realities = current_texts(&fold(&events), ClaimKind::Reality);
+        assert!(
+            realities.iter().any(|text| text == literal),
+            "{realities:?}"
+        );
+        assert!(
+            realities.iter().any(|text| text == paraphrase),
+            "{realities:?}"
+        );
+        assert_eq!(
+            realities
+                .iter()
+                .filter(|text| text.as_str() == literal)
+                .count(),
+            1
+        );
     }
 
     #[test]
