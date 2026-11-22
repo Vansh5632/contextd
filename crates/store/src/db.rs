@@ -181,6 +181,7 @@ pub fn insert_event(conn: &Connection, event: &ProcessedEvent) -> Result<()> {
     // Writes every field, including the enrichment ones. The hot path leaves
     // those `None` and fills them in later, but a function that silently
     // discarded part of the struct it was handed would be a trap.
+    //
     conn.execute(
         "INSERT INTO events
             (id, timestamp_ms, source, payload, score, session_id, use_case, memory_type, summary)
@@ -499,7 +500,7 @@ pub fn get_fold_events(conn: &Connection) -> Result<Vec<RawEvent>> {
     let mut stmt = conn.prepare(&format!(
         "{EVENT_SELECT}
          WHERE source IN ('shell', 'claim')
-         ORDER BY timestamp_ms ASC, id ASC"
+         ORDER BY timestamp_ms ASC, rowid ASC"
     ))?;
     let rows = stmt.query_map([], processed_from_row)?;
     let mut events = Vec::new();
@@ -517,7 +518,7 @@ pub fn get_handoff_events(conn: &Connection) -> Result<Vec<RawEvent>> {
     let mut stmt = conn.prepare(&format!(
         "{EVENT_SELECT}
          WHERE source IN ('shell', 'note', 'claim')
-         ORDER BY timestamp_ms ASC, id ASC"
+         ORDER BY timestamp_ms ASC, rowid ASC"
     ))?;
     let rows = stmt.query_map([], processed_from_row)?;
     let mut events = Vec::new();

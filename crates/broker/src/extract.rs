@@ -507,8 +507,8 @@ pub fn observation_event(obs: Observation) -> Result<RawEvent, String> {
 pub fn admit_candidates(log: &mut Vec<RawEvent>, candidates: Vec<Candidate>) -> HandoffReport {
     sort_log(log);
     let mut report = HandoffReport::default();
-    let mut seen = seed_seen(log);
     let mut projection = fold(log);
+    let mut seen = seed_seen(&projection);
     let mut diagnostics = Vec::new();
     for candidate in candidates {
         accept_or_record(
@@ -538,11 +538,12 @@ pub fn apply_extraction_verified(
     sort_log(log);
     let original_len = log.len();
     let applied = cited_notes(&log[..original_len]);
-    let mut seen = seed_seen(&log[..original_len]);
     let mut projection = fold(log);
     let mut report = HandoffReport::default();
     let mut diagnostics = Vec::new();
     withdraw_incomplete_realities(log, &mut projection, &mut report, &mut diagnostics);
+    withdraw_passed_realities(log, &mut projection, &mut report, &mut diagnostics);
+    let mut seen = seed_seen(&projection);
 
     for index in 0..original_len {
         let event = log[index].clone();
@@ -797,6 +798,7 @@ pub fn run_handoff_with(
 /// Reality claims the deterministic router cannot prove. Classify these before
 /// taking the SQLite writer.
 pub fn semantic_requests(events: &[RawEvent]) -> Vec<crate::verify::SemanticRequest> {
+    let projection = fold(events);
     let mut diagnostics = Vec::new();
     let mut requests = Vec::new();
     for (index, event) in events.iter().enumerate() {
@@ -814,15 +816,69 @@ pub fn semantic_requests(events: &[RawEvent]) -> Vec<crate::verify::SemanticRequ
                 continue;
             }
             let evidence = judgment_evidence(&draft, events);
-            if crate::verify::needs_model_span(&draft.text, &evidence, draft.primary) {
-                requests.push(crate::verify::SemanticRequest {
-                    claim: draft.text,
-                    evidence,
-                });
+            if !crate::verify::needs_model_span(&draft.text, &evidence, draft.primary) {
+                continue;
             }
+            if decision_stands(&projection, &draft, events) {
+                continue;
+            }
+            requests.push(crate::verify::SemanticRequest {
+                claim: draft.text,
+                evidence,
+            });
         }
     }
     requests
+}
+
+/// A current decision whose cited tool output has not changed does not need
+/// another model call. An open placeholder hypothesis still does.
+fn decision_stands(projection: &Projection, draft: &Draft, events: &[RawEvent]) -> bool {
+    let wanted = collapse(&draft.text);
+    let Some(claim) = projection.claims.iter().find(|claim| {
+        claim.status == ClaimStatus::Current
+            && claim.origin == ClaimOrigin::Agent
+            && collapse(&claim.text) == wanted
+    }) else {
+        return false;
+    };
+    let open_placeholder = claim.confidence == ClaimConfidence::Hypothesis
+        && claim.evidence_ids.iter().all(|id| {
+            event_by_id(events, id).is_none_or(|event| event.source != EventSource::Note)
+        });
+    if open_placeholder {
+        return false;
+    }
+    evidence_unchanged(claim, events)
+}
+
+fn evidence_unchanged(claim: &Claim, events: &[RawEvent]) -> bool {
+    let mut commands = BTreeSet::new();
+    let mut cited_outputs = BTreeSet::new();
+    for id in &claim.evidence_ids {
+        let Some(event) = event_by_id(events, id) else {
+            continue;
+        };
+        if event.source != EventSource::Shell {
+            continue;
+        }
+        commands.insert((payload_str(event, "cwd"), payload_str(event, "command")));
+        cited_outputs.insert(payload_str(event, "output"));
+    }
+    if commands.is_empty() {
+        return false;
+    }
+    events
+        .iter()
+        .filter(|event| event.source == EventSource::Shell)
+        .all(|event| {
+            let key = (payload_str(event, "cwd"), payload_str(event, "command"));
+            if !commands.contains(&key) {
+                return true;
+            }
+            let output = payload_str(event, "output");
+            output.trim().is_empty() || cited_outputs.contains(&output)
+        })
 }
 
 /// Drop model verdicts whose tool output changed while the request was in flight.
@@ -920,7 +976,8 @@ fn retract_note(
     report: &mut HandoffReport,
     diagnostics: &mut Vec<DecisionTrace>,
 ) {
-    let Some(target) = longest_quoted_claim(projection, text) else {
+    let task_id = note_task(log, note).map(|event| task_id_for_subject(&task_for(event)));
+    let Some(target) = longest_quoted_claim(projection, text, task_id.as_deref()) else {
         trace(
             diagnostics,
             "apply_extraction",
@@ -1296,7 +1353,9 @@ fn drafts_for_note(
     task: &str,
     diagnostics: &mut Vec<DecisionTrace>,
 ) -> Vec<Draft> {
-    if has_word(text, "constraint") {
+    // An agent conclusion that uses the word is still an agent claim.
+    // Speaker metadata decides authorship.
+    if has_word(text, "constraint") && payload_str(note, "speaker") != "agent" {
         let mut drafts = Vec::new();
         for (index, sentence) in sentences(text).into_iter().enumerate() {
             if normative(sentence) {
@@ -1391,7 +1450,7 @@ fn drafts_for_note(
 fn user_constraints(note: &RawEvent, text: &str, task: &str) -> Vec<Draft> {
     let mut drafts = Vec::new();
     for (index, sentence) in sentences(text).into_iter().enumerate() {
-        if normative(sentence) {
+        if user_requirement(sentence) {
             drafts.push(speech_draft(
                 note,
                 sentence,
@@ -1600,6 +1659,14 @@ fn speech_draft(
 
 fn note_task<'a>(events: &'a [RawEvent], note: &RawEvent) -> Option<&'a RawEvent> {
     let session = payload_str(note, "session");
+    if let Some(support) =
+        support_by_id(events, note).filter(|event| event.source == EventSource::Shell)
+        && payload_str(support, "session") == session
+        && let Some(task_event) =
+            failing_in_directory(events, &session, &payload_str(support, "cwd"))
+    {
+        return Some(task_event);
+    }
     if !open_sessions(events).contains(&session) {
         return None;
     }
@@ -1650,6 +1717,17 @@ fn is_source_read(event: Option<&RawEvent>) -> bool {
     }
     let command = collapse(&payload_str(event, "command")).to_lowercase();
     starts_word(&command, "sed") || starts_word(&command, "grep")
+}
+
+fn user_requirement(sentence: &str) -> bool {
+    if sentence.trim().ends_with('?') {
+        return false;
+    }
+    if normative(sentence) {
+        return true;
+    }
+    has_word(sentence, "keep")
+        && (has_word(sentence, "unchanged") || has_word(sentence, "preserve"))
 }
 
 fn normative(sentence: &str) -> bool {
@@ -1756,18 +1834,19 @@ fn span_suffix(sentence_index: usize, span_index: usize) -> String {
     }
 }
 
-fn shell_state(event: &RawEvent) -> Option<((String, String), Option<i64>)> {
+fn shell_state(event: &RawEvent) -> Option<((String, String, String), Option<i64>)> {
     if event.source != EventSource::Shell {
         return None;
     }
     let session = payload_str(event, "session");
+    let cwd = payload_str(event, "cwd");
     let command = collapse(&payload_str(event, "command"));
     let code = event.payload.get("exit_code").and_then(Value::as_i64);
-    Some(((session, command), code))
+    Some(((session, cwd, command), code))
 }
 
 fn open_sessions(events: &[RawEvent]) -> BTreeSet<String> {
-    let mut latest: BTreeMap<(String, String), Option<i64>> = BTreeMap::new();
+    let mut latest: BTreeMap<(String, String, String), Option<i64>> = BTreeMap::new();
     for event in events {
         if let Some((key, code)) = shell_state(event) {
             latest.insert(key, code);
@@ -1775,13 +1854,13 @@ fn open_sessions(events: &[RawEvent]) -> BTreeSet<String> {
     }
     latest
         .into_iter()
-        .filter_map(|((session, _), code)| code.is_some_and(|code| code != 0).then_some(session))
+        .filter_map(|((session, _, _), code)| code.is_some_and(|code| code != 0).then_some(session))
         .collect()
 }
 
 fn failing_command<'a>(events: &'a [RawEvent], session: Option<&str>) -> Option<&'a RawEvent> {
-    let mut latest: BTreeMap<(String, String), Option<i64>> = BTreeMap::new();
-    let mut first: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut latest: BTreeMap<(String, String, String), Option<i64>> = BTreeMap::new();
+    let mut first: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for (index, event) in events.iter().enumerate() {
         let Some((key, code)) = shell_state(event) else {
             continue;
@@ -1808,6 +1887,34 @@ fn failing_command<'a>(events: &'a [RawEvent], session: Option<&str>) -> Option<
         }
     }
     None
+}
+
+/// The still-failing command in one directory. Same command text in another
+/// directory is a different task.
+fn failing_in_directory<'a>(
+    events: &'a [RawEvent],
+    session: &str,
+    cwd: &str,
+) -> Option<&'a RawEvent> {
+    let mut latest: BTreeMap<String, i64> = BTreeMap::new();
+    let mut first: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, event) in events.iter().enumerate() {
+        if event.source != EventSource::Shell {
+            continue;
+        }
+        if payload_str(event, "session") != session || payload_str(event, "cwd") != cwd {
+            continue;
+        }
+        let Some(code) = event.payload.get("exit_code").and_then(Value::as_i64) else {
+            continue;
+        };
+        let command = collapse(&payload_str(event, "command"));
+        latest.insert(command.clone(), code);
+        first.entry(command).or_insert(index);
+    }
+    latest.iter().find_map(|(command, code)| {
+        (*code != 0).then(|| &events[*first.get(command).expect("first index")])
+    })
 }
 
 fn task_for(event: &RawEvent) -> String {
@@ -1864,12 +1971,15 @@ fn failing_subjects(events: &[RawEvent]) -> BTreeSet<String> {
 fn longest_quoted_claim<'a>(
     projection: &'a Projection,
     text: &str,
+    task_id: Option<&str>,
 ) -> Option<&'a contextd_core::claim::Claim> {
     projection
         .claims
         .iter()
         .filter(|claim| {
-            claim.status == contextd_core::claim::ClaimStatus::Current && text.contains(&claim.text)
+            claim.status == contextd_core::claim::ClaimStatus::Current
+                && text.contains(&claim.text)
+                && task_id.is_none_or(|id| claim.task_id == id)
         })
         .max_by_key(|claim| claim.text.len())
 }
@@ -1888,24 +1998,18 @@ fn current_with_text<'a>(
     })
 }
 
-fn seed_seen(events: &[RawEvent]) -> Vec<(String, String)> {
-    let mut seen = Vec::new();
-    for event in events {
-        if event.source != EventSource::Claim {
-            continue;
-        }
-        let Ok(claim) = serde_json::from_value::<ClaimEvent>(event.payload.clone()) else {
-            continue;
-        };
-        if claim.op != ClaimOp::Assert {
-            continue;
-        }
-        let (Some(kind), Some(text)) = (claim.kind, claim.text.as_deref()) else {
-            continue;
-        };
-        seen.push((kind.as_str().to_string(), collapse(text).to_lowercase()));
-    }
-    seen
+fn seed_seen(projection: &Projection) -> Vec<(String, String)> {
+    projection
+        .claims
+        .iter()
+        .filter(|claim| claim.status == ClaimStatus::Current)
+        .map(|claim| {
+            (
+                claim.kind.as_str().to_string(),
+                collapse(&claim.text).to_lowercase(),
+            )
+        })
+        .collect()
 }
 
 /// True when every reality span that still needs a model already has a
@@ -1980,7 +2084,7 @@ fn push_event(log: &mut Vec<RawEvent>, event: ClaimEvent, id: String) {
         .map(|event| event.timestamp_ms)
         .max()
         .unwrap_or(0)
-        .saturating_add(1000);
+        .saturating_add(1);
     log.push(RawEvent {
         id,
         timestamp_ms,
@@ -1990,11 +2094,10 @@ fn push_event(log: &mut Vec<RawEvent>, event: ClaimEvent, id: String) {
 }
 
 fn sort_log(log: &mut [RawEvent]) {
-    log.sort_by(|left, right| {
-        left.timestamp_ms
-            .cmp(&right.timestamp_ms)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    // Equal timestamps keep the order the log was loaded in. That order is
+    // submission order (`rowid`), not ULID order, so a same-millisecond
+    // retract stays after the event it corrects.
+    log.sort_by(|left, right| left.timestamp_ms.cmp(&right.timestamp_ms));
 }
 
 fn skip(report: &mut HandoffReport, unit: &str, reason: &str) {
@@ -2655,6 +2758,82 @@ fn claim_has_complete_shell(claim: &Claim, log: &[RawEvent]) -> bool {
             }
         })
     })
+}
+
+/// An agent finding on a command that has since passed is no longer established.
+///
+/// Another task whose command is still failing is left alone. A hypothesis is
+/// left alone. The projector still owns the exit-code line.
+fn withdraw_passed_realities(
+    log: &mut Vec<RawEvent>,
+    projection: &mut Projection,
+    report: &mut HandoffReport,
+    diagnostics: &mut Vec<DecisionTrace>,
+) {
+    let mut latest: BTreeMap<String, i64> = BTreeMap::new();
+    for event in log.iter() {
+        if event.source != EventSource::Shell {
+            continue;
+        }
+        let Some(code) = event.payload.get("exit_code").and_then(Value::as_i64) else {
+            continue;
+        };
+        let task_id = task_id_for_subject(&shell_subject(
+            &payload_str(event, "cwd"),
+            &payload_str(event, "command"),
+        ));
+        latest.insert(task_id, code);
+    }
+    let stale: Vec<Claim> = projection
+        .claims
+        .iter()
+        .filter(|claim| {
+            claim.status == ClaimStatus::Current
+                && claim.origin == ClaimOrigin::Agent
+                && claim.kind == ClaimKind::Reality
+                && claim.confidence == ClaimConfidence::Inferred
+                && latest.get(&claim.task_id).is_some_and(|code| *code == 0)
+        })
+        .cloned()
+        .collect();
+    for claim in stale {
+        trace(
+            diagnostics,
+            "admit",
+            &claim.text,
+            "rejected",
+            "retract",
+            "insufficient",
+        );
+        let supersede = ClaimEvent {
+            op: ClaimOp::Supersede,
+            claim_id: format!("passed_{}", claim.id),
+            task_id: claim.task_id.clone(),
+            kind: None,
+            subject: None,
+            text: None,
+            confidence: None,
+            origin: ClaimOrigin::Agent,
+            outcome: None,
+            artifact_refs: Vec::new(),
+            evidence_ids: claim.evidence_ids.clone(),
+            supersedes: Some(claim.id.clone()),
+        };
+        if validate(ClaimOrigin::Agent, &supersede)
+            .and_then(|_| validate_against_projection(ClaimOrigin::Agent, &supersede, projection))
+            .is_err()
+        {
+            continue;
+        }
+        push_event(log, supersede, format!("c2_passed_{}", claim.id));
+        *projection = fold(log);
+        report.accepted.push(json!({
+            "claim_id": format!("passed_{}", claim.id),
+            "kind": "retract",
+            "text": claim.text,
+            "evidence_ids": claim.evidence_ids,
+        }));
+    }
 }
 
 /// A reality whose tool output was cut off or removed is no longer established.
@@ -3379,6 +3558,412 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn placed_shell(
+        id: &str,
+        at: u64,
+        session: &str,
+        cwd: &str,
+        command: &str,
+        output: &str,
+        code: i64,
+    ) -> RawEvent {
+        RawEvent {
+            id: id.into(),
+            timestamp_ms: at,
+            source: EventSource::Shell,
+            payload: json!({
+                "command": command,
+                "exit_code": code,
+                "cwd": cwd,
+                "session": session,
+                "output": output,
+            }),
+        }
+    }
+
+    fn claim_on(events: &[RawEvent], text: &str) -> Option<contextd_core::claim::Claim> {
+        fold(events)
+            .claims
+            .into_iter()
+            .find(|claim| claim.text == text && claim.status == ClaimStatus::Current)
+    }
+
+    #[test]
+    fn a_cited_command_keeps_its_own_directory_task() {
+        let beta = "beta_budget increments";
+        let mut events = vec![
+            placed_shell(
+                "a",
+                1,
+                "s",
+                "/work/alpha",
+                "pytest -q",
+                "alpha_budget += 1\n",
+                1,
+            ),
+            placed_shell(
+                "b",
+                2,
+                "s",
+                "/work/beta",
+                "pytest -q",
+                "beta_budget += 1\n",
+                1,
+            ),
+            conclusion("c", 3, beta, "b"),
+        ];
+        events[2].payload["session"] = json!("s");
+        let report = apply_extraction(&mut events);
+        assert!(report.rejected.is_empty(), "{:?}", report.rejected);
+        let claim = claim_on(&events, beta).expect("beta claim");
+        let wanted = task_id_for_subject(&shell_subject("/work/beta", "pytest -q"));
+        assert_eq!(claim.task_id, wanted, "claim landed on another directory");
+        assert_ne!(
+            claim.task_id,
+            task_id_for_subject(&shell_subject("/work/alpha", "pytest -q"))
+        );
+    }
+
+    #[test]
+    fn an_empty_session_does_not_merge_directories() {
+        let right = "right_budget increments";
+        let mut events = vec![
+            placed_shell(
+                "l",
+                1,
+                "",
+                "/work/left",
+                "pytest -q",
+                "left_budget += 1\n",
+                1,
+            ),
+            placed_shell(
+                "r",
+                2,
+                "",
+                "/work/right",
+                "pytest -q",
+                "right_budget += 1\n",
+                1,
+            ),
+            conclusion("c", 3, right, "r"),
+        ];
+        events[2].payload["session"] = json!("");
+        apply_extraction(&mut events);
+        let claim = claim_on(&events, right).expect("right claim");
+        assert_eq!(
+            claim.task_id,
+            task_id_for_subject(&shell_subject("/work/right", "pytest -q"))
+        );
+    }
+
+    #[test]
+    fn an_agent_constraint_sentence_stays_an_agent_claim() {
+        let text = "A constraint is to keep the signature unchanged.";
+        let mut events = vec![
+            shell("s", 1, "pytest -q", "1 failed\n", 1),
+            conclusion("c", 2, text, "s"),
+        ];
+        apply_extraction(&mut events);
+        let claim = claim_on(&events, text).expect("stored claim");
+        assert_eq!(claim.origin, ClaimOrigin::Agent);
+    }
+
+    #[test]
+    fn a_user_keep_unchanged_note_is_a_user_constraint() {
+        let text = "Keep the public CLI unchanged.";
+        let mut note = conclusion("c", 2, text, "s");
+        note.payload["role"] = json!("user");
+        note.payload["speaker"] = json!("user");
+        let mut events = vec![shell("s", 1, "pytest -q", "1 failed\n", 1), note];
+        apply_extraction(&mut events);
+        let claim = claim_on(&events, text).expect("user requirement");
+        assert_eq!(claim.origin, ClaimOrigin::User);
+        assert_eq!(claim.kind, ClaimKind::Constraint);
+        assert_eq!(claim.confidence, ClaimConfidence::Stated);
+    }
+
+    #[test]
+    fn a_passed_command_retires_its_finding_and_leaves_another_task() {
+        let finding = "attempt_budget increments before open_socket";
+        let widget = "widget_count increments before flush_buffer";
+        let hypothesis = "attempt_budget might increment before open_socket";
+        let mut events = vec![
+            placed_shell(
+                "w",
+                1,
+                "other",
+                "/work/other",
+                "go test",
+                "def flush(self):\n    self.widget_count += 1\n    self.flush_buffer()\n",
+                1,
+            ),
+            conclusion("wc", 2, widget, "w"),
+            placed_shell(
+                "p",
+                3,
+                "app",
+                "/work/app",
+                "pytest -q",
+                "def deliver(self, message):\n    self.attempt_budget += 1\n    self.open_socket()\n",
+                1,
+            ),
+            conclusion("h", 4, hypothesis, "p"),
+            conclusion("f", 5, finding, "p"),
+        ];
+        for event in events
+            .iter_mut()
+            .filter(|event| event.source == EventSource::Note)
+        {
+            let support = event.payload["support_event_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let session = if support == "w" { "other" } else { "app" };
+            event.payload["session"] = json!(session);
+        }
+        apply_extraction(&mut events);
+        assert!(claim_on(&events, finding).is_some());
+        assert!(claim_on(&events, widget).is_some());
+        events.push(placed_shell(
+            "pass",
+            6,
+            "app",
+            "/work/app",
+            "pytest -q",
+            "1 passed\n",
+            0,
+        ));
+        events.push(placed_shell(
+            "src",
+            7,
+            "app",
+            "/work/app",
+            "sed -n 1,40p courier.py",
+            "def deliver(self, message):\n    self.open_socket()\n",
+            0,
+        ));
+        apply_extraction(&mut events);
+        assert!(
+            claim_on(&events, finding).is_none(),
+            "stale finding stayed current"
+        );
+        assert!(
+            claim_on(&events, widget).is_some(),
+            "unrelated task was retired"
+        );
+        assert!(
+            fold(&events)
+                .claims
+                .iter()
+                .any(|claim| { claim.text == finding && claim.status == ClaimStatus::Superseded })
+        );
+    }
+
+    #[test]
+    fn a_retract_does_not_cross_tasks() {
+        let alpha = "alpha_budget increments";
+        let beta = "beta_budget increments";
+        let mut events = vec![
+            placed_shell(
+                "a",
+                1,
+                "alpha",
+                "/work/alpha",
+                "pytest -q",
+                "alpha_budget += 1\n",
+                1,
+            ),
+            conclusion("ac", 2, alpha, "a"),
+            placed_shell(
+                "b",
+                3,
+                "beta",
+                "/work/beta",
+                "pytest -q",
+                "beta_budget += 1\n",
+                1,
+            ),
+            conclusion("bc", 4, beta, "b"),
+        ];
+        events[1].payload["session"] = json!("alpha");
+        events[3].payload["session"] = json!("beta");
+        apply_extraction(&mut events);
+        let mut retract = note("r", 5, alpha);
+        retract.payload["role"] = json!("retract");
+        retract.payload["session"] = json!("beta");
+        events.push(retract);
+        apply_extraction(&mut events);
+        assert!(
+            claim_on(&events, alpha).is_some(),
+            "alpha was retracted from beta"
+        );
+        assert!(claim_on(&events, beta).is_some());
+    }
+
+    #[test]
+    fn a_retracted_claim_can_be_stated_again() {
+        let text = "attempt_budget increments before open_socket";
+        let listing =
+            "def deliver(self, message):\n    self.attempt_budget += 1\n    self.open_socket()\n";
+        let mut events = vec![
+            shell("s", 1, "pytest -q", "1 failed\n", 1),
+            shell("g", 2, "sed -n 1,40p courier.py", listing, 0),
+            conclusion("c", 3, text, "g"),
+        ];
+        apply_extraction(&mut events);
+        assert!(claim_on(&events, text).is_some());
+        let mut retract = note("r", 4, text);
+        retract.payload["role"] = json!("retract");
+        events.push(retract);
+        apply_extraction(&mut events);
+        assert!(claim_on(&events, text).is_none());
+        events.push(conclusion("again", 5, text, "g"));
+        apply_extraction(&mut events);
+        let claim = claim_on(&events, text).expect("restatement");
+        assert_eq!(claim.confidence, ClaimConfidence::Inferred);
+    }
+
+    #[test]
+    fn an_unchanged_semantic_claim_is_not_sent_to_the_model_again() {
+        let claim = "the quota left counter grows by one before the permit is released";
+        let listing =
+            "def release(self, permit):\n    self.quota_left += 1\n    self.release_permit()\n";
+        let mut events = vec![
+            shell("s", 1, "pytest -q", "1 failed\n", 1),
+            shell("g", 2, "sed -n 1,20p release.py", listing, 0),
+            conclusion("c", 3, claim, "g"),
+        ];
+        assert_eq!(semantic_requests(&events).len(), 1);
+        apply_extraction_verified(
+            &mut events,
+            &supported_verdict(claim, "self.quota_left += 1"),
+        );
+        assert!(
+            semantic_requests(&events).is_empty(),
+            "unchanged evidence requested another model call"
+        );
+        events.push(shell("g2", 4, "sed -n 1,20p release.py", "changed\n", 0));
+        assert_eq!(semantic_requests(&events).len(), 1);
+    }
+
+    #[test]
+    fn the_same_command_in_another_directory_is_not_new_evidence() {
+        let alpha = "the alpha counter grows by one";
+        let beta = "the beta counter grows by one";
+        let mut events = vec![
+            placed_shell("a", 1, "s", "/work/alpha", "pytest -q", "alpha += 1\n", 1),
+            conclusion("ac", 2, alpha, "a"),
+            placed_shell("b", 3, "s", "/work/beta", "pytest -q", "beta += 1\n", 1),
+            conclusion("bc", 4, beta, "b"),
+        ];
+        events[1].payload["session"] = json!("s");
+        events[3].payload["session"] = json!("s");
+        assert_eq!(semantic_requests(&events).len(), 2);
+        let mut verification = supported_verdict(alpha, "alpha += 1");
+        verification
+            .verdicts
+            .insert(beta.to_string(), verification.verdicts[alpha].clone());
+        verification.verdicts.get_mut(beta).unwrap().evidence_quote = "beta += 1".into();
+        apply_extraction_verified(&mut events, &verification);
+        assert!(
+            semantic_requests(&events).is_empty(),
+            "the other directory was treated as changed evidence"
+        );
+    }
+
+    #[test]
+    fn a_same_millisecond_retract_keeps_submission_order_across_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "contextd-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = AppConfig {
+            db_path: dir.join("events.db"),
+            socket_path: std::path::PathBuf::from("/tmp/contextd-order-test.sock"),
+            ..AppConfig::default()
+        };
+        let text = "attempt_budget increments before open_socket";
+        let store = store::Store::open(&config).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let conn = store.writer().await;
+            // "a" sorts before "z", but z was submitted first. Row order must win.
+            for event in [
+                shell("z", 5_000, "pytest -q", "1 failed\n", 1),
+                shell(
+                    "a",
+                    5_000,
+                    "sed -n 1,40p courier.py",
+                    "def deliver(self, message):\n    self.attempt_budget += 1\n    self.open_socket()\n",
+                    0,
+                ),
+            ] {
+                store::db::insert_event(&conn, &ProcessedEvent::new(event, 1.0)).unwrap();
+            }
+            let note = conclusion("c", 5_000, text, "a");
+            store::db::insert_event(&conn, &ProcessedEvent::new(note, 1.0)).unwrap();
+            let loaded = store::db::get_handoff_events(&conn).unwrap();
+            let ids: Vec<&str> = loaded.iter().map(|event| event.id.as_str()).collect();
+            assert_eq!(ids, vec!["z", "a", "c"], "submission order was lost: {ids:?}");
+            run_handoff(&conn).unwrap();
+            let retract = ClaimEvent {
+                op: ClaimOp::Supersede,
+                claim_id: "c".into(),
+                task_id: task_id_for_subject(&shell_subject("/work", "pytest -q")),
+                kind: None,
+                subject: None,
+                text: None,
+                confidence: None,
+                origin: ClaimOrigin::User,
+                outcome: None,
+                artifact_refs: Vec::new(),
+                evidence_ids: Vec::new(),
+                supersedes: Some("c".into()),
+            };
+            // 500 ms after the observations. The old claim stamp was max+1000,
+            // which sorted this retract before the claim on replay.
+            let raw = RawEvent {
+                id: "retract".into(),
+                timestamp_ms: 5_500,
+                source: EventSource::Claim,
+                payload: serde_json::to_value(&retract).unwrap(),
+            };
+            store::db::insert_claim_event(&conn, &ProcessedEvent::new(raw, 1.0)).unwrap();
+            memory::project::rebuild(&conn).unwrap();
+            let projection = store::db::load_projection(&conn).unwrap();
+            assert!(
+                projection.claims.iter().any(|claim| {
+                    claim.text == text && claim.status == ClaimStatus::Superseded
+                }),
+                "replay applied the retract before the claim: {:?}",
+                projection
+                    .claims
+                    .iter()
+                    .filter(|claim| claim.text == text)
+                    .map(|claim| claim.status)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                projection
+                    .claims
+                    .iter()
+                    .filter(|claim| claim.text == text)
+                    .all(|claim| claim.status != ClaimStatus::Current)
+            );
+        });
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
